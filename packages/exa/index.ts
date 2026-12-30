@@ -56,47 +56,25 @@ const post = async (
 
 // The wording below follows Exa's own guidance for agents: its MCP server's tool descriptions and
 // search skill (https://mcp.exa.ai/mcp), and https://exa.ai/docs/search/best-practices.
-const searchDescription = `Search the web for any topic and get clean, ready-to-use content, including live transit, flights, weather, places, sports and market data.
+const searchDescription = `Search the web and get clean, ready-to-use content, including live transit, flights, weather, places, sports and market data.
 
-Best for: Finding current information, news, facts, people, companies, or answering questions about any topic. Also transit directions, metro, bus and train timetables, next departures and travel times, flight status, forecasts, opening hours, events, products, jobs, podcasts, papers, filings and law.
+Best for: current information, and facts, people, companies or pages that only the web has. Also transit directions, timetables, next departures and travel times, flight status, forecasts, opening hours, events, products, jobs, podcasts, papers, filings and law.
 Returns: Clean text content from top search results, as highlights unless you set contents. Use { "text": { "maxCharacters": 2000 } } only when broad page context is necessary.
 
 Query tips:
 describe the ideal page, not keywords. "blog post comparing React and Vue performance" not "React vs Vue".
 If highlights are insufficient, follow up with api.contents.getContents on the best URLs.`;
 
-const instructions = `Exa is a search engine with rich structured data, including people, companies, news, publications, and more.
+const instructions = `Search when the answer depends on current facts or on something only the web has. Each search uses the person's Exa credits and normally asks for their approval, so send one good query rather than several. Don't search for what you already know, or when they asked for another source.
 
-Search with custom.search before answering unless you're certain the answer can't have changed since your training cutoff. Use api.contents.getContents to read the contents of one or more URLs.
-
-## Write better queries
-
-- Describe the pages you want, not a bag of keywords. Include the subject and any source type, time period, or other detail that changes what a relevant result looks like.
-- Pass an objective with every search. The query says what to retrieve; the objective says what the task needs from the results.
-- When a question should be settled by a primary or official source, such as a regulator's rule, a company's filing, a clinical guideline or an agency's statistics, start the query with "Prefer a specific primary or official answer page." Leave it off for lookups of a specific page, local, product or how-to questions and quick facts.
-- When results need improvement, change one part of the request at a time: clarify the query first, add only hard constraints, and change the search type last.
-- Use domain and publication-date filters only when a result that violates the constraint cannot be used.
-
-## Live data
-
-Use search for live transit, flights, weather, places, sports and market data without integrating a separate API for each one. Results come from the Exa Library, with URLs under https://exa.ai/library, which lists every collection.
-
-Name the location, line, flight or team precisely and include a date whenever the answer changes over time. Add the condition or attribute that matters to your task instead of asking for broad information.
-
-- Transit: "next departures Red Line from Harvard to South Station Boston", "Red Line subway service alerts Boston today". Name the line, both stops and the city.
-- Flights: "UA599 flight status", "nonstop flights from New York to Chicago January 15 2027"
-- Weather: "will it rain in Austin this weekend"
-- Places: "late-night ramen in the Sunset District with outdoor seating"
-- Sports and markets: "NBA scores last night", "bitcoin price today"
-
-Transit pages list the next few departures, even when the query names a later time. For a later trip, estimate from the line's frequency and say so.
-
-## Read pages
-
-- api.contents.getContents takes text, highlights and maxAgeHours at the top level of the body, not inside contents.
-- Omit maxAgeHours to accept a cached copy. Set it to 0 to fetch the page live, for content that changes by the minute.
-- One URL can fail while another succeeds, so inspect statuses.
+- Describe the pages you want, not a bag of keywords: the subject, the kind of source and the time period. Pass an objective that says what the task needs from the results.
+- When a primary or official source should settle the question, such as a regulator's rule, a company's filing or an agency's statistics, start the query with "Prefer a specific primary or official answer page." Leave it off for a specific page, local, product or how-to questions and quick facts.
+- Live transit, flight, weather, place, sports and market data come back from the same search, as pages under https://exa.ai/library. Name the line, stops, flight, place or team, and the date: "next departures Red Line from Harvard to South Station Boston", "UA599 flight status". A transit page lists only the next few departures. If the person asked about a later time, say that it isn't listed.
+- api.contents.getContents takes text, highlights and maxAgeHours at the top level of the body, not inside contents. Leave maxAgeHours out to accept a cached copy, or set it to 0 to fetch the page live. One URL can fail while another succeeds, so check statuses.
 `;
+
+// Exa's limit. The schema builder has no maxLength, so it is checked before the paid call.
+const maxObjective = 4096;
 
 // The spec marks POST /search and POST /answer as server-sent-event responses, so the
 // generator drops them. These tools call them with stream=false, which returns plain JSON.
@@ -114,7 +92,7 @@ const exaCustom = (account: { fields: { token: string } }, signal: AbortSignal) 
           objective: string({
             minLength: 1,
             description:
-              "Goal for this search turn; say which documents should rank first, which should be excluded, and what specific facts or figures to pull from them.",
+              "Goal for this search turn; say which documents should rank first, which should be excluded, and what specific facts or figures to pull from them. At most 4,096 characters.",
           }).optional(),
           type: string({
             description:
@@ -135,12 +113,16 @@ const exaCustom = (account: { fields: { token: string } }, signal: AbortSignal) 
         }),
         approval: always(),
       },
-      async ({ fetch }, input) =>
-        post(fetch, signal, account.fields.token, "/search", {
+      async ({ fetch }, input) => {
+        if (input.objective !== undefined && input.objective.length > maxObjective) {
+          throw new Error(`objective has ${input.objective.length} characters. Exa accepts at most ${maxObjective}. Nothing was searched.`);
+        }
+        return post(fetch, signal, account.fields.token, "/search", {
           ...input,
-          contents: input.contents ?? { highlights: true },
+          contents: input.contents === undefined ? { highlights: true } : input.contents,
           stream: false,
-        }),
+        });
+      },
     ),
     answer: mutation(
       {
